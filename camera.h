@@ -6,26 +6,51 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#endif
 
-#define CALLBACK __stdcall
+// backbuffer shared with the window procedure so WM_PAINT can redraw it
+struct gui_backbuffer {
+    HDC memDC;
+    int width;
+    int height;
+};
 
+static void blit_backbuffer(HWND hwnd, HDC hdc, const gui_backbuffer& bb) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    SetStretchBltMode(hdc, HALFTONE);
+    SetBrushOrgEx(hdc, 0, 0, nullptr);
+    StretchBlt(hdc, 0, 0, client.right, client.bottom,
+               bb.memDC, 0, 0, bb.width, bb.height, SRCCOPY);
+}
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        auto bb = reinterpret_cast<const gui_backbuffer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (bb)
+            blit_backbuffer(hwnd, hdc, *bb);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
     }
 
-    return DefWindowProc(hwnd, msg, wParam, lParam);
-}        
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+#endif
 
 class camera {
   public:
@@ -169,7 +194,8 @@ class camera {
 
     // progressively renders the image in the console
     void render_progressive_console(const hittable& world) {
-        std::cout << "P3\n" << image_width << ' ' << image_height << "\n255\n";
+        // PPM is row-major, so columns are buffered and written once complete
+        std::vector<color> image(size_t(image_width) * image_height);
 
         for (int i = 0; i < image_width; ++i) {
             std::clog << "\rColumn " << i+1 << "/" << image_width << std::flush;
@@ -179,9 +205,14 @@ class camera {
                     ray r = get_ray(i, j);
                     pixel_color += ray_color(r, max_depth, world);
                 }
-                write_color(std::cout, pixel_samples_scale * pixel_color);
+                image[size_t(j) * image_width + i] = pixel_samples_scale * pixel_color;
             }
         }
+
+        std::cout << "P3\n" << image_width << ' ' << image_height << "\n255\n";
+        for (const auto& pixel : image)
+            write_color(std::cout, pixel);
+
         std::clog << "\rDone.                 \n";
     }
 
@@ -189,12 +220,10 @@ class camera {
 
     // progressively renders the image in a windows gui window
     void render_progressive_gui(const hittable& world) {
-        std::vector<uint32_t> framebuffer(image_width * image_height);
-
         WNDCLASSW wc = {};
         wc.lpfnWndProc = WindowProc;
-
         wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.lpszClassName = L"RayTracingWindow";
 
         if (!RegisterClassW(&wc)) {
@@ -202,24 +231,26 @@ class camera {
             return;
         }
 
-        int win_w = image_width;
-        int win_h = image_height;
-
+        // shrink the client area to fit the cap while preserving the aspect ratio
         const int max_win_w = 1280;
         const int max_win_h = 720;
+        double scale = std::min({1.0, double(max_win_w) / image_width, double(max_win_h) / image_height});
+        int client_w = std::max(1, int(image_width * scale));
+        int client_h = std::max(1, int(image_height * scale));
 
-        if (win_w > max_win_w) win_w = max_win_w;
-        if (win_h > max_win_h) win_h = max_win_h;
+        const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        RECT frame = {0, 0, client_w, client_h};
+        AdjustWindowRect(&frame, style, FALSE);
 
         HWND hwnd = CreateWindowExW(
             0,
             L"RayTracingWindow",
             L"Ray Tracing - Progressive Column",
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            win_w,
-            win_h,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
             nullptr,
             nullptr,
             wc.hInstance,
@@ -236,21 +267,13 @@ class camera {
         BITMAPINFO bmi = {};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = image_width;
-        bmi.bmiHeader.biHeight = -image_height;
+        bmi.bmiHeader.biHeight = -image_height;   // negative height = top-down rows
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
 
         void* bits = nullptr;
-
-        HBITMAP hBitmap = CreateDIBSection(
-            hdc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &bits,
-            nullptr,
-            0
-        );
+        HBITMAP hBitmap = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
 
         if (!hBitmap) {
             std::cerr << "Failed to create DIB section\n";
@@ -259,10 +282,33 @@ class camera {
             return;
         }
 
+        uint32_t* pixels = static_cast<uint32_t*>(bits);
+        std::fill(pixels, pixels + size_t(image_width) * image_height, 0u);
+
         HDC memDC = CreateCompatibleDC(hdc);
-        SelectObject(memDC, hBitmap);
+        HGDIOBJ oldBitmap = SelectObject(memDC, hBitmap);
+
+        gui_backbuffer backbuffer{memDC, image_width, image_height};
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&backbuffer));
+
+        auto cleanup = [&] {
+            if (IsWindow(hwnd)) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                ReleaseDC(hwnd, hdc);
+                DestroyWindow(hwnd);
+            }
+            SelectObject(memDC, oldBitmap);
+            DeleteDC(memDC);
+            DeleteObject(hBitmap);
+        };
+
+        // WM_QUIT is posted to the thread, not the window, so the message
+        // loops must not filter on hwnd or closing the window never ends them
+        MSG msg;
 
         for (int i = 0; i < image_width; ++i) {
+            GdiFlush();
+
             for (int j = 0; j < image_height; ++j) {
                 color pixel_color(0,0,0);
 
@@ -273,57 +319,24 @@ class camera {
 
                 color final = pixel_samples_scale * pixel_color;
 
-                final = color(
-                    linear_to_gamma(final.x()),
-                    linear_to_gamma(final.y()),
-                    linear_to_gamma(final.z())
-                );
+                uint32_t r = gamma_component_to_byte(linear_to_gamma(final.x()));
+                uint32_t g = gamma_component_to_byte(linear_to_gamma(final.y()));
+                uint32_t b = gamma_component_to_byte(linear_to_gamma(final.z()));
 
-                static const interval intensity(0.0, 0.999);
-
-                uint8_t r = uint8_t(256 * intensity.clamp(final.x()));
-                uint8_t g = uint8_t(256 * intensity.clamp(final.y()));
-                uint8_t b = uint8_t(256 * intensity.clamp(final.z()));
-
-                size_t idx = j * image_width + i;
-
-                framebuffer[idx] =
-                    (uint32_t(b) << 16) |
-                    (uint32_t(g) << 8)  |
-                    uint32_t(r);
+                // 32bpp BI_RGB DIBs store each pixel as 0x00RRGGBB (BGRA bytes in memory)
+                pixels[size_t(j) * image_width + i] = (r << 16) | (g << 8) | b;
             }
 
-            memcpy(bits, framebuffer.data(), framebuffer.size() * sizeof(uint32_t));
+            blit_backbuffer(hwnd, hdc, backbuffer);
 
-            SetStretchBltMode(hdc, HALFTONE);
-
-            StretchBlt(
-                hdc,
-                0,
-                0,
-                win_w,
-                win_h,
-                memDC,
-                0,
-                0,
-                image_width,
-                image_height,
-                SRCCOPY
-            );
-
-            MSG msg;
-
-            while (PeekMessage(&msg, hwnd, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessage(&msg);
-
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
-                    DeleteDC(memDC);
-                    DeleteObject(hBitmap);
-                    ReleaseDC(hwnd, hdc);
-                    DestroyWindow(hwnd);
+                    std::clog << "\nWindow closed, rendering aborted.\n";
+                    cleanup();
                     return;
                 }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
 
             std::clog << "\rColumn " << i+1 << "/" << image_width << std::flush;
@@ -331,16 +344,12 @@ class camera {
 
         std::clog << "\rRendering finished. Close the window to exit.\n";
 
-        MSG msg;
-
-        while (GetMessage(&msg, hwnd, 0, 0)) {
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
-            DispatchMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
-        DeleteDC(memDC);
-        DeleteObject(hBitmap);
-        ReleaseDC(hwnd, hdc);
+        cleanup();
     }
 
 #endif
