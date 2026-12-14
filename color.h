@@ -22,7 +22,7 @@ inline int gamma_component_to_byte(double component) {
 }
 
 // writes a color value to the output stream
-void write_color(std::ostream& out, const color& pixel_color) {
+inline void write_color(std::ostream& out, const color& pixel_color) {
     // extract and gamma‑correct components
     double r = linear_to_gamma(pixel_color.x());
     double g = linear_to_gamma(pixel_color.y());

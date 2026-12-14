@@ -6,9 +6,11 @@ add_executable(InOneWeekend
     main.cc
 )
 
-target_link_libraries(InOneWeekend
-    gdi32
-    user32
-)
+if(WIN32)
+    target_link_libraries(InOneWeekend
+        gdi32
+        user32
+    )
+endif()
 
 set_property(TARGET InOneWeekend PROPERTY CXX_STANDARD 20)
